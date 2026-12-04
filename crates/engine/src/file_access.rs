@@ -322,10 +322,11 @@ fn same_component(a: Component, b: Component) -> bool {
     }
 }
 
-/// A Windows device name (`CON`, `NUL`, `COM1`… also with an extension), which names no file.
+/// A Windows device name (`CON`, `NUL`, `COM1`, `COM¹`… also with an extension or a colon), which names no file.
 fn is_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
-    let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"));
+    let stem = component.split(['.', ':']).next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
+    let numbered =
+        |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
@@ -474,11 +475,11 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
             return Some(why);
         }
         let joined = match prefix.parent() {
-            Some(parent) if !target.is_absolute() && !parent.as_os_str().is_empty() => parent.join(target),
+            Some(parent) if !target.is_absolute() && !parent.as_os_str().is_empty() => join_as_written(parent, &target),
             _ => target,
         };
         let next = match path.strip_prefix(prefix) {
-            Ok(rest) if !rest.as_os_str().is_empty() => joined.join(rest),
+            Ok(rest) if !rest.as_os_str().is_empty() => join_as_written(&joined, rest),
             _ => joined,
         };
         if let Some(why) = refused_prefix(&next, roots) {
@@ -514,12 +515,25 @@ fn is_native_name(path: &Path) -> bool {
     matches!(path.as_os_str().as_encoded_bytes(), [b'\\', rest @ ..] if rest.first() != Some(&b'\\'))
 }
 
+/// `base` and `rest` as one path, each as it was written: `Path::join` onto a verbatim path (`\\?\C:\work`) drops a `..` of `rest`
+/// together with the name before it, which would hide that name (a link) from the walk.
+fn join_as_written(base: &Path, rest: &Path) -> PathBuf {
+    let mut joined = base.as_os_str().to_owned();
+    if !matches!(joined.as_encoded_bytes().last(), Some(b'\\' | b'/')) {
+        joined.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    joined.push(rest.as_os_str());
+    PathBuf::from(joined)
+}
+
 /// `path` without the separator it ends in, when it has a name to end in: `C:\work\remote\` is `C:\work\remote`, but the
 /// root `C:\` and a path ending in `..` are kept. Every other component is kept as it was written, `..` included.
 fn without_trailing_separator(path: &Path) -> PathBuf {
     let ends_in_separator = matches!(path.as_os_str().as_encoded_bytes().last(), Some(b'\\' | b'/'));
     match (ends_in_separator, path.parent(), path.file_name()) {
-        (true, Some(parent), Some(name)) => parent.join(name),
+        // `Path::join` onto a `\\?\` path normalizes it, which would drop a `..` and the link named before it.
+        (true, Some(parent), Some(name)) if !parent.as_os_str().is_empty() => join_as_written(parent, Path::new(name)),
+        (true, Some(_), Some(name)) => PathBuf::from(name),
         _ => path.to_path_buf(),
     }
 }
@@ -547,6 +561,30 @@ fn lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link tests need Windows' right to make symbolic links. Without it they fail, so that a run which could not
+    /// build the link never counts as a pass; `WORDCRAFT_SKIP_LINK_TESTS=1` skips them knowingly.
+    #[cfg(windows)]
+    fn no_link_fixture(why: &str) {
+        assert!(std::env::var_os("WORDCRAFT_SKIP_LINK_TESTS").is_some(), "not tested, {why} (turn on Developer Mode, or set WORDCRAFT_SKIP_LINK_TESTS=1)");
+        eprintln!("skipped: {why}");
+    }
+
+    /// A `remote\..` after an absolute link stays in the path walked, so the link `remote` is still judged.
+    #[cfg(windows)]
+    #[test]
+    fn a_dot_dot_after_an_absolute_link_still_judges_the_link_before_it() {
+        let (base, roots) = folders("alias-dot-dot");
+        let (alias, remote) = (base.join("in").join("alias"), base.join("outside").join("remote"));
+        if std::os::windows::fs::symlink_dir(base.join("outside"), &alias).is_err() || std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &remote).is_err() {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let e = roots.check(&format!(r"\\?\{}\remote\..\a.docx", alias.display()), Access::Read).unwrap_err();
+        assert!(e.contains("UNC"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     /// A fresh folder holding `in` (read root), `out` (write root) and `outside`.
     fn folders(name: &str) -> (PathBuf, Arc<AutomationRoots>) {
@@ -649,7 +687,7 @@ mod tests {
         let made = |_: &Path, _: &Path| false;
         // Windows needs Developer Mode or elevation to make links: nothing to test without them.
         if !made(&base.join("outside/secret.docx"), &base.join("in/leak.docx")) {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -765,7 +803,7 @@ mod tests {
         let (base, roots) = folders("unc-link-bare");
         let link = base.join("in").join("bare");
         if std::os::windows::fs::symlink_dir(r"\\203.0.113.5", &link).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -786,7 +824,7 @@ mod tests {
         for n in 1..=9 {
             let target = if n == 9 { "sub".to_string() } else { format!(r"sub\..\l{}", n + 1) };
             if std::os::windows::fs::symlink_dir(&target, folder.join(format!("l{n}"))).is_err() {
-                eprintln!("skipped: symbolic links can't be made here");
+                no_link_fixture("symbolic links can't be made here");
                 let _ = std::fs::remove_dir_all(base);
                 return;
             }
@@ -820,7 +858,7 @@ mod tests {
         if std::os::windows::fs::symlink_dir(r"\Device\Mup\203.0.113.5\s", &link).is_err()
             || std::fs::read_link(&link).ok().as_deref() != Some(std::path::Path::new(r"\Device\Mup\203.0.113.5\s"))
         {
-            eprintln!("skipped: this system can't make that link, or stores its text differently");
+            no_link_fixture("this system can't make that link, or stores its text differently");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -838,7 +876,7 @@ mod tests {
         let (base, roots) = folders("trimmed-link");
         let link = base.join("in").join("trimmed");
         if std::os::windows::fs::symlink_dir(r"remote.", &link).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -856,7 +894,7 @@ mod tests {
         let (base, roots) = folders("device-link");
         let link = base.join("in").join("device");
         if std::os::windows::fs::symlink_dir(r"nul", &link).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -864,6 +902,15 @@ mod tests {
         assert!(e.contains("reserved device name"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Two paths are joined with every component as written, `..` included, even onto a verbatim path.
+    #[test]
+    fn paths_are_joined_as_written() {
+        assert_eq!(join_as_written(Path::new("/a/b"), Path::new("c/../d")), Path::new("/a/b/c/../d"));
+        assert_eq!(join_as_written(Path::new("/a/b/"), Path::new("c")), Path::new("/a/b/c"));
+        #[cfg(windows)]
+        assert_eq!(join_as_written(Path::new(r"\\?\C:\work"), Path::new(r"remote\..\a.docx")).as_os_str(), r"\\?\C:\work\remote\..\a.docx");
     }
 
     /// A trailing separator is dropped from the last name only: the root, a `..` and the other names stay as written.
@@ -879,6 +926,8 @@ mod tests {
             assert_eq!(without_trailing_separator(Path::new(r"C:\")), Path::new(r"C:\"));
             assert_eq!(without_trailing_separator(Path::new(r"\\?\C:\work\remote\..\a")), Path::new(r"\\?\C:\work\remote\..\a"));
             assert_eq!(without_trailing_separator(Path::new(r"\\?\C:\work\remote\")), Path::new(r"\\?\C:\work\remote"));
+            let kept = without_trailing_separator(Path::new(r"\\?\C:\work\remote\..\safe\"));
+            assert_eq!(kept.as_os_str(), r"\\?\C:\work\remote\..\safe", "the parent's `..` stays");
         }
     }
 
@@ -890,7 +939,7 @@ mod tests {
         let (base, roots) = folders("slashed-link");
         let link = base.join("in").join("slashed");
         if std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &link).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -920,7 +969,7 @@ mod tests {
         let (base, roots) = folders("unc-link-dotdot");
         let (remote, alias) = (base.join("in").join("remote"), base.join("in").join("alias"));
         if std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &remote).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -939,7 +988,7 @@ mod tests {
         let (base, roots) = folders("unc-link");
         let file_link = base.join("in/leak.docx");
         if std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\x.docx", &file_link).is_err() {
-            eprintln!("skipped: symbolic links can't be made here");
+            no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
@@ -974,12 +1023,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Reserved device names are told with an extension, a colon and the superscript digits, and ordinary names are not.
     #[test]
     fn device_names() {
-        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.docx", "NUL "] {
+        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.docx", "NUL ", "COM¹", "Lpt²", "lpt³.txt", "COM1:", "nul:x"] {
             assert!(is_device_name(d), "{d}");
         }
-        for f in ["console", "com10", "COM0", "lpt", "a.docx", "nul-x"] {
+        for f in ["console", "com10", "COM0", "lpt", "a.docx", "nul-x", "COM⁴", "com¹0", "console:x"] {
             assert!(!is_device_name(f), "{f}");
         }
     }
