@@ -672,6 +672,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A link is followed before the path is compared with the roots, so one that leads outside is refused.
     #[test]
     fn links_are_followed_before_comparing() {
         let (base, roots) = folders("links");
