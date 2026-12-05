@@ -565,7 +565,10 @@ mod tests {
     /// The link tests need Windows' right to make symbolic links. Without it they fail, so that a run which could not
     /// build the link never counts as a pass; `WORDCRAFT_SKIP_LINK_TESTS=1` skips them knowingly.
     fn no_link_fixture(why: &str) {
-        assert!(std::env::var("WORDCRAFT_SKIP_LINK_TESTS").as_deref() == Ok("1"), "not tested, {why} (turn on Developer Mode, or set WORDCRAFT_SKIP_LINK_TESTS=1)");
+        assert!(
+            std::env::var("WORDCRAFT_SKIP_LINK_TESTS").as_deref() == Ok("1"),
+            "not tested, {why} (turn on Developer Mode, or set WORDCRAFT_SKIP_LINK_TESTS=1)"
+        );
         eprintln!("skipped: {why}");
     }
 
@@ -575,7 +578,9 @@ mod tests {
     fn a_dot_dot_after_an_absolute_link_still_judges_the_link_before_it() {
         let (base, roots) = folders("alias-dot-dot");
         let (alias, remote) = (base.join("in").join("alias"), base.join("outside").join("remote"));
-        if std::os::windows::fs::symlink_dir(base.join("outside"), &alias).is_err() || std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &remote).is_err() {
+        if std::os::windows::fs::symlink_dir(base.join("outside"), &alias).is_err()
+            || std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &remote).is_err()
+        {
             no_link_fixture("symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
